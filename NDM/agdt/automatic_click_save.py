@@ -62,6 +62,7 @@ USERNAME = "99991001"
 TARGET_MSG = "stock is not available for the given materials"  # lowercase compare
 CONSUMED_MSG = "meter consumed successfully"                   # lowercase compare, no trailing dot
 MF_MSG = "mf is 1, meter consumption will be calculated with this mf only"  # after PT Ratio: just OK
+REQUIRED_MSG = "required fields are missing in the request"   # screenshot + OK + next row (like stock)
 
 # Used when the Excel column is empty
 DEFAULTS = {
@@ -127,6 +128,7 @@ WAIT_AFTER_RETRIEVING_SEC = 60  # wait for the real result pop-up after "retriev
 ALREADY_TEXT = "Already in NDM"   # written to the ndm_status column in Excel
 CONSUMED_TEXT = "Consumed - form filled"  # written to ndm_status; row is skipped on re-run
 SAVED_TEXT = "Saved"                      # written to ndm_status after a confirmed save; row skipped on re-run
+REQUIRED_TEXT = "Required fields missing" # written to ndm_status; the row is tried again on re-run
 AUTO_SAVE = True            # True = the script clicks Save itself; False = it waits for YOU to click Save
 SAVE_SELECTOR = ""          # optional CSS selector of the Save button; empty = input[value="Save"] or button "Save"
 # Pop-ups after Save that count as "saved OK" (lowercase fragments). Anything else after Save = stop and hand over.
@@ -142,7 +144,7 @@ SAVE_CANDIDATES = [
     'input[type="image"][alt="Save" i]:visible',
     ':text-is("Save"):visible',          # any element whose text is exactly "Save"
 ]
-SCRIPT_VERSION = "autosave v5 (2026-11-27)"   # printed at start, so you can see which file is running
+SCRIPT_VERSION = "autosave v6 (2026-11-27)"   # printed at start, so you can see which file is running
 RETRIEVING_MSG = "retrieving response"  # this pop-up is only OK'd, never stops the script
 OUT_DIR = Path("ndm_output")
 SHOT_DIR = OUT_DIR / "screenshots"
@@ -332,6 +334,7 @@ class PopupState:
         self.retrieving = 0     # how many times "retrieving response.." was OK'd
         self.mf_ok = 0          # how many "MF IS 1..." pop-ups were OK'd (never reset)
         self.saving = False     # True only while we wait for the result of our own Save click
+        self.shot_ok = None     # did the last pop-up screenshot work? (None = no screenshot tried)
         self.last_event = 0.0   # time of the last pop-up
 
     def reset(self):
@@ -362,11 +365,21 @@ def make_dialog_handler(state: PopupState):
             SHOT_DIR.mkdir(parents=True, exist_ok=True)
             await asyncio.sleep(0.7)  # let the pop-up appear on screen
             path = SHOT_DIR / f"{state.shot_prefix}_STOCK_{stamp()}.png"
-            await asyncio.to_thread(os_screenshot, path)
+            state.shot_ok = await asyncio.to_thread(os_screenshot, path)
             try:
                 await dialog.accept()
             finally:
                 state.kind = "stock"  # move on only AFTER screenshot + OK are done
+        elif norm(dialog.message) == REQUIRED_MSG:
+            # "Required Fields Are Missing In The Request": screenshot first (pop-up visible), then OK
+            SHOT_DIR.mkdir(parents=True, exist_ok=True)
+            await asyncio.sleep(0.7)  # let the pop-up appear on screen
+            path = SHOT_DIR / f"{state.shot_prefix}_REQUIRED_{stamp()}.png"
+            state.shot_ok = await asyncio.to_thread(os_screenshot, path)
+            try:
+                await dialog.accept()
+            finally:
+                state.kind = "required"  # move on only AFTER screenshot + OK are done
         elif norm(dialog.message) == CONSUMED_MSG:
             # "Meter consumed successfully." - click OK, the date step follows
             try:
@@ -402,7 +415,7 @@ async def click_get_meter(page, state: PopupState):
             limit, ref = WAIT_FOR_POPUP_SEC, start
         if time.monotonic() - ref > limit:
             break
-    if state.kind in ("stock", "consumed"):
+    if state.kind in ("stock", "consumed", "required"):
         try:
             await click_task
         except Exception:  # noqa: BLE001
@@ -561,6 +574,12 @@ async def click_save(page, state, row):
             except Exception:  # noqa: BLE001
                 pass
             return "saved"
+        if state.kind == "required":
+            try:
+                await asyncio.wait_for(click_task, 10)
+            except Exception:  # noqa: BLE001
+                pass
+            return "required"
         if state.kind == "other":
             return "other"  # we do not touch click_task / the pop-up
         return "none"
@@ -752,6 +771,11 @@ async def main(xlsx, start):
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     print(f"Found {len(rows)} rows. Starting...")
     print(f"Script: {SCRIPT_VERSION} | AUTO_SAVE={AUTO_SAVE}")
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        print("   !! WARNING: Pillow is not installed - screenshots of pop-ups will NOT be saved.\n"
+              "   !! Close the script and run:  pip install pillow")
 
     xl = ExcelStatus(xlsx)
     state = PopupState()
@@ -833,7 +857,21 @@ async def main(xlsx, start):
                 except Exception:  # noqa: BLE001
                     pass
                 log(row, "STOCK_NOT_AVAILABLE", "screenshot taken, moved on")
-                print("   -> Stock not available. Screenshot taken, next row.")
+                shot = ("pop-up screenshot saved" if state.shot_ok
+                        else "POP-UP SCREENSHOT FAILED - run: pip install pillow")
+                print(f"   -> Stock not available ({shot}). Next row.")
+                continue
+
+            if result == "required":
+                try:
+                    await page.screenshot(path=SHOT_DIR / f"{state.shot_prefix}_REQUIRED_form_{stamp()}.png")
+                except Exception:  # noqa: BLE001
+                    pass
+                log(row, "REQUIRED_FIELDS_MISSING", "pop-up screenshot taken, OK clicked, moved on")
+                xl.set(n, REQUIRED_TEXT)
+                shot = ("pop-up screenshot saved" if state.shot_ok
+                        else "POP-UP SCREENSHOT FAILED - run: pip install pillow")
+                print(f"   -> 'Required Fields Are Missing' ({shot}), OK clicked. Next row.")
                 continue
 
             if result == "consumed":
@@ -889,6 +927,10 @@ async def main(xlsx, start):
                 if outcome == "other":
                     reason = ("A pop-up appeared after Save that is not a known 'saved successfully' message. "
                               "Check it yourself. If it means the meter was saved, add its text to SAVE_SUCCESS_MSGS.")
+                elif outcome == "required":
+                    reason = ("After Save the site said 'Required Fields Are Missing In The Request' "
+                              "(pop-up screenshot saved, OK clicked). The meter is consumed but NOT saved - "
+                              "please check the form and save it yourself.")
                 elif outcome == "error":
                     reason = f"Could not click Save ({err}). Click Save yourself."
                 else:
