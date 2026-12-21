@@ -1,21 +1,21 @@
 """
-WhatsApp message -> ServeIT job (removal / repair / breakdown) -> Job ID reply (usi chat me)
+WhatsApp message -> ServeIT job (removal / repair / breakdown) -> Job ID reply (in the same chat)
 
-Message format (apne "Message yourself" chat me bhejo):
+Message format (send it in your own "Message yourself" chat):
     removal 33/11 KV ANTROLI Q1065681
     repair  33/11 KV ANTROLI Q1065682
-    breakdown 33/11 KV ANTROLI Q1065689, Q1065690      (kai meters = har meter ka alag job)
-Pehla shabd job type, last me meter number(s), beech ka hissa substation ka naam.
+    breakdown 33/11 KV ANTROLI Q1065689, Q1065690      (several meters = one separate job per meter)
+The first word is the job type, the meter number(s) come last, and the part in between is the substation name.
 
-Job banne ke turant baad assign karna ho to end me " to <user>" ya " @<user>" likho:
+To assign the job right after it is created, add " to <user>" or " @<user>" at the end:
     removal 33/11 KV ANTROLI Q1065681 to 138VikramB
-(user na likho aur --assign-user / DEFAULT_ASSIGN_USER set ho to wahi user. Dono na ho to sirf job banta hai.)
+(If you give no user, the --assign-user / DEFAULT_ASSIGN_USER value is used. If neither is set, the job is only created.)
 
 Modes
-  python whatsapp_job_bot.py --mode console  --dry-run   # bina WhatsApp, bina asli job (parse + reply test)
-  python whatsapp_job_bot.py --mode selfchat --dry-run   # WhatsApp Web, apna chat, asli job nahi
-  python whatsapp_job_bot.py --mode selfchat             # asli jobs (ServeIT password poochega)
-  python whatsapp_job_bot.py --mode whatsapp             # dusron ke message (ALLOWED_SENDERS)
+  python whatsapp_job_bot.py --mode console  --dry-run   # no WhatsApp, no real job (tests parsing + replies)
+  python whatsapp_job_bot.py --mode selfchat --dry-run   # WhatsApp Web, your own chat, no real job
+  python whatsapp_job_bot.py --mode selfchat             # real jobs (asks for the ServeIT password)
+  python whatsapp_job_bot.py --mode whatsapp             # messages from other people (ALLOWED_SENDERS)
 
 Setup:  pip install playwright openpyxl   &   playwright install chromium
 """
@@ -35,17 +35,20 @@ import serveit_job
 
 # ------------------------------------------------------------------ config
 LOG_FILE = "jobs_log.xlsx"
-SELF_NUMBER = "917256945437"         # apna number (country code ke saath, bina + / space) - selfchat ke liye
-SELF_REPLY_UNKNOWN = False           # True = selfchat me job format na ho to "Not a job message" reply (debug ke liye)
-BOT_MARK = "[BOT] "                  # bot ke apne reply is se shuru hote hain, dobara process nahi hote
-ALLOWED_SENDERS = [                  # sirf --mode whatsapp ke liye (naam ya 91XXXXXXXXXX)
+SELF_NUMBER = "917256945437"         # your own number (with country code, no + or spaces) - used for selfchat
+SELF_REPLY_UNKNOWN = False           # True = in selfchat, reply "Not a job message" when the format is wrong (for debugging)
+PROFILE_DIR = Path(__file__).resolve().parent / "profile_whatsapp"   # the WhatsApp login is saved here
+ANNOUNCE = True                      # in selfchat, send a "[BOT] Online / Offline" message on start/stop
+BOT_MARK = "[BOT] "                  # the bot's own replies start with this, so they are not processed again
+ALLOWED_SENDERS = [                  # only for --mode whatsapp (name or 91XXXXXXXXXX)
     # "Rahul Sharma", "919876543210",
 ]
-DEFAULT_ASSIGN_USER = ""             # khali = jab tak message me "to <user>" na ho, assign nahi hoga
+DEFAULT_ASSIGN_USER = ""             # empty = jobs are not assigned unless the message has "to <user>"
+REQUIRED_METER_PREFIX = "Q"          # only PROQ-100 meters (they start with Q) are accepted; "" = accept any meter
 LOG_COLS = ["Time", "Sender", "Message", "Job type", "Substation", "Meter", "Job ID", "Status", "Remark",
             "Assigned to", "Assign status"]
 
-KEYWORDS = {                         # message ka pehla shabd -> job type
+KEYWORDS = {                         # first word of the message -> job type
     "removal": "removal", "remove": "removal",
     "repair": "repair", "repaired": "repair",
     "breakdown": "breakdown", "bd": "breakdown",
@@ -58,11 +61,11 @@ USAGE = ("Format: <removal|repair|breakdown> <substation name> <meter no> [to <u
 
 # ------------------------------------------------------------------ message parse
 def parse_request(text):
-    """(request, error). request=None, error=None => ye job message hi nahi hai (ignore)."""
+    """(request, error). request=None, error=None => this is not a job message (ignore it)."""
     clean = re.sub(r"[,;\n]+", " ", text or "").strip()
     assign_to = ""
     m = ASSIGN_RE.search(clean)
-    if m and not METER_RE.match(m.group(1)):               # "... to Q1065681" ko user na samjho
+    if m and not METER_RE.match(m.group(1)):               # do not treat "... to Q1065681" as a user
         assign_to = m.group(1)
         clean = clean[:m.start()]
     words = clean.split()
@@ -75,7 +78,7 @@ def parse_request(text):
     meters = []
     while rest and METER_RE.match(rest[-1]):
         meters.insert(0, rest.pop().upper())
-    substation = re.sub(r"\s+to$", "", " ".join(rest).strip(), flags=re.I)      # "... to Q123" jaisa bacha "to" hatao
+    substation = re.sub(r"\s+to$", "", " ".join(rest).strip(), flags=re.I)      # remove a leftover "to", as in "... to Q123"
     substation = re.sub(r"\s*/\s*", "/", substation)                           # "33 /11 KV" -> "33/11 KV"
     if not meters:
         return None, f"Meter number not found at the end of the message. {USAGE}"
@@ -91,7 +94,7 @@ class JobLog:
         if self.path.exists():
             self.wb = load_workbook(self.path)
             self.ws = self.wb.active
-            for i in range(self.ws.max_column + 1, len(LOG_COLS) + 1):      # purani log file me naye columns
+            for i in range(self.ws.max_column + 1, len(LOG_COLS) + 1):      # add the new columns to an old log file
                 self.ws.cell(1, i).value = LOG_COLS[i - 1]
         else:
             self.wb = Workbook()
@@ -109,12 +112,12 @@ class JobLog:
         try:
             self.wb.save(self.path)
         except PermissionError:
-            print(f"WARNING: {self.path.name} Excel me khuli hai, log save nahi hua.")
+            print(f"WARNING: {self.path.name} is open in Excel, the log could not be saved.")
 
 
-# ------------------------------------------------------------------ core (WhatsApp se alag)
+# ------------------------------------------------------------------ core (independent of WhatsApp)
 def handle_message(text, sender, log, svc, default_user=""):
-    """Message se reply text banata hai. None = kuch nahi bhejna."""
+    """Builds the reply text from a message. None = send nothing."""
     req, err = parse_request(text)
     if err:
         return err
@@ -122,7 +125,10 @@ def handle_message(text, sender, log, svc, default_user=""):
         return None
 
     user = req["assign_to"] or default_user
-    results = [(m, svc.create_job(req["kind"], req["substation"], m)) for m in req["meters"]]
+    prefix = REQUIRED_METER_PREFIX.upper()
+    valid = [m for m in req["meters"] if not prefix or m.startswith(prefix)]
+    rejected = [m for m in req["meters"] if m not in valid]
+    results = [(m, svc.create_job(req["kind"], req["substation"], m)) for m in valid]
 
     created = [r["job_id"] for _m, r in results if r["status"] == "created"]
     assign = svc.assign_jobs(req["kind"], created, user) if (user and created) else None
@@ -131,7 +137,7 @@ def handle_message(text, sender, log, svc, default_user=""):
     for meter, res in results:
         st, sub = res["status"], res.get("substation") or req["substation"]
         shown = req["substation"]
-        if serveit_job.norm_key(sub) != serveit_job.norm_key(shown):       # site ka naam alag mila (fuzzy match) - dikhao
+        if serveit_job.norm_key(sub) != serveit_job.norm_key(shown):       # the site's name differs (fuzzy match) - show it
             shown = f"{shown} (matched: {sub})"
         label = f"{req['kind']} | {shown} | {meter}"
         if st == "created":
@@ -158,6 +164,10 @@ def handle_message(text, sender, log, svc, default_user=""):
             lines.append(f"{label}: failed - {res['message'][:160]}")
             log.add(sender, text, req["kind"], sub, meter, "", "Failed" if st == "error" else "Unrecognized",
                     res["message"])
+    for meter in rejected:                                   # not a PROQ-100 meter: never create a job for it
+        lines.append(f"{meter}: not a PROQ-100 meter (must start with {prefix}) - no job created.")
+        log.add(sender, text, req["kind"], req["substation"], meter, "", "Rejected",
+                f"Meter does not start with {prefix}")
     return "\n".join(lines)
 
 
@@ -175,7 +185,7 @@ def allowed(title, allow_all):
 def wa_open(ctx):
     page = ctx.new_page()
     page.goto("https://web.whatsapp.com")
-    print(">>> Pehli baar QR code scan karo (Phone > Linked devices). Ho jaye to script aage badhegi...")
+    print(">>> First time only: scan the QR code (Phone > Linked devices). The script continues once you are in...")
     page.wait_for_selector("#pane-side", timeout=300_000)
     print("WhatsApp Web ready.")
     return page
@@ -205,7 +215,7 @@ def wa_poll_once(page, handler, allow_all):
     for i in range(max(incoming.count() - n, 0), incoming.count()):
         texts.append(" ".join(incoming.nth(i).locator("span.selectable-text").all_inner_texts()))
     if not allowed(title, allow_all):
-        print(f"[ignored] {title}: sender allowed list me nahi hai")
+        print(f"[ignored] {title}: sender is not in the allowed list")
         return True
     for t in texts:
         print(f"[{title}] {t}")
@@ -232,13 +242,13 @@ def wa_open_self(page, number):
     page.wait_for_selector("#main footer div[contenteditable='true']", timeout=120_000)
     try:
         title = page.locator("#main header span[dir='auto']").first.inner_text().strip()
-        print(f"Chat khula: '{title}'  (ye aapka 'Message yourself' chat hona chahiye)")
+        print(f"Chat opened: '{title}'  (this should be your 'Message yourself' chat)")
     except Exception:                                    # noqa: BLE001
-        print("Chat khul gaya (title padh nahi paaya).")
+        print("Chat opened (could not read the title).")
 
 
 def wait_chat_settled(page, quiet=3.0, max_wait=30.0):
-    """WhatsApp chat ka purana history thoda thoda karke load karta hai; jab tak count na rukey, ruko."""
+    """WhatsApp loads the old chat history in pieces; wait until the message count stops changing."""
     start = time.time()
     last, stable_since = -1, time.time()
     while time.time() - start < max_wait:
@@ -257,8 +267,8 @@ def selfchat_snapshot(page):
 
 
 def selfchat_step(page, state, handler):
-    """Ek pass. Sirf wahi messages jo pichhle sabse naye message ke NEECHE aaye (naye aaye hue).
-    Upar load hui purani history ignore hoti hai."""
+    """One pass. Handles only messages that arrived BELOW the newest message seen before (the new ones).
+    Older history that gets loaded above it is ignored."""
     msgs = page.evaluate(JS_READ_MESSAGES)
     ids = [m["id"] for m in msgs]
     seen, last = state["seen"], state["last"]
@@ -266,38 +276,40 @@ def selfchat_step(page, state, handler):
         fresh = msgs[ids.index(last) + 1:]
     elif last is None:
         fresh = msgs
-    else:                                                   # anchor screen se hat gaya
+    else:                                                   # the anchor message is no longer on screen
         fresh = [m for m in msgs if m["id"] not in seen]
     fresh = [m for m in fresh if m["id"] not in seen]
-    seen.update(ids)                                        # pehle seen mark: error aaye to bhi loop na bane
+    seen.update(ids)                                        # mark as seen first, so an error cannot cause a loop
     if ids:
         state["last"] = ids[-1]
     for m in fresh:
         text = (m["text"] or "").strip()
         if not text or text.startswith(BOT_MARK.strip()):
-            continue                                        # bot ke apne reply
+            continue                                        # the bot's own replies
         print(f"[self] {text}")
         reply = handler(text, "self")
         if not reply and SELF_REPLY_UNKNOWN:
             reply = "Not a job message. " + USAGE
         if reply:
-            wa_send(page, BOT_MARK + reply)                 # [BOT] se shuru, agle pass me skip
+            wa_send(page, BOT_MARK + reply)                 # starts with [BOT], skipped on the next pass
 
 
-def selfchat_loop(page, handler, poll=2.0, cycles=None):
-    print("Chat ka history load hone ka intezaar...")
+def selfchat_loop(page, handler, poll=2.0, cycles=None, announce=False):
+    print("Waiting for the chat history to load...")
     wait_chat_settled(page)
     state = selfchat_snapshot(page)
-    print(f"{len(state['seen'])} purane messages ignore kiye. Ab apne 'Message yourself' chat me job message bhejo.")
+    print(f"{len(state['seen'])} old messages ignored. Now send a job message in your 'Message yourself' chat.")
     if not state["seen"]:
-        print("WARNING: is chat me abhi koi message screen par nahi mila (khali chat ya selector badla hua).")
+        print("WARNING: no messages found on screen in this chat (empty chat, or the page layout changed).")
+    if announce:
+        wa_send(page, BOT_MARK + "Online.")
     n = 0
     while cycles is None or n < cycles:
         selfchat_step(page, state, handler)
         time.sleep(poll)
         n += 1
         if cycles is None and n % 15 == 0:
-            print(f"(chat dekh raha hoon - {len(state['seen'])} messages screen par; naya message bhejo)")
+            print(f"(watching the chat - {len(state['seen'])} messages on screen; send a new message)")
 
 
 # ------------------------------------------------------------------ main
@@ -306,56 +318,60 @@ def main():
     ap.add_argument("--mode", choices=["console", "selfchat", "whatsapp"], default="console")
     ap.add_argument("--self-number", default=SELF_NUMBER)
     ap.add_argument("--assign-user", default=DEFAULT_ASSIGN_USER,
-                    help="message me \"to <user>\" na ho to is user ko assign karo")
-    ap.add_argument("--dry-run", action="store_true", help="asli ServeIT job nahi banega")
-    ap.add_argument("--allow-all", action="store_true", help="(whatsapp mode) kisi bhi sender ka message maano")
+                    help="assign to this user when the message has no \"to <user>\"")
+    ap.add_argument("--dry-run", action="store_true", help="do not create real ServeIT jobs")
+    ap.add_argument("--allow-all", action="store_true", help="(whatsapp mode) accept messages from any sender")
     a = ap.parse_args()
 
     if a.mode == "whatsapp" and not ALLOWED_SENDERS and not a.allow_all:
-        raise SystemExit("ALLOWED_SENDERS khali hai. Script me naam/number daalo, "
-                         "ya (sirf test ke liye) --allow-all lagao.")
+        raise SystemExit("ALLOWED_SENDERS is empty. Add names/numbers in the script, "
+                         "or (for testing only) use --allow-all.")
 
     log_path = serveit_job.RESULTS_DIR / LOG_FILE
-    for old_log in (Path(LOG_FILE), Path(__file__).resolve().parent / LOG_FILE):   # purani jobs_log.xlsx ko naye folder me le jao
+    for old_log in (Path(LOG_FILE), Path(__file__).resolve().parent / LOG_FILE):   # move the old jobs_log.xlsx into the new folder
         if old_log.exists() and not log_path.exists():
             old_log.replace(log_path)
-            print(f"Purani {LOG_FILE} output/results me le gaya.")
+            print(f"Moved the old {LOG_FILE} to output/results.")
     log = JobLog(log_path)
     print(f"Results: {serveit_job.RESULTS_DIR}\nErrors : {serveit_job.ERRORS_DIR}")
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser, sv_page, pwd = None, None, ""
         if not a.dry_run:
-            pwd = os.environ.get("FFS_PASS") or getpass.getpass(f"ServeIT password for {serveit_job.USERNAME}: ")
+            pwd = os.environ.get("FFS_PASS")
+            if not pwd:
+                if not sys.stdin.isatty():
+                    raise SystemExit("Cannot ask for the ServeIT password here. Run the script in a terminal, or set the FFS_PASS environment variable.")
+                pwd = getpass.getpass(f"ServeIT password for {serveit_job.USERNAME}: ")
             browser = p.chromium.launch(headless=serveit_job.HEADLESS, slow_mo=serveit_job.SLOW_MO)
             ctx = browser.new_context(ignore_https_errors=True, viewport={"width": 1530, "height": 950})
             sv_page = ctx.new_page()
             sv_page.set_default_timeout(20_000)
             serveit_job.login(sv_page, pwd)
-        # job banane aur assign karne ka login ek hi hai: ek hi browser page / session dono ke liye
+        # the same login is used to create and assign jobs: one browser page / session for both
         assign_page, assign_pwd = sv_page, pwd
         svc = serveit_job.ServeIT(sv_page, pwd, a.dry_run, assign_page, assign_pwd)
         handler = lambda text, sender: handle_message(text, sender, log, svc, a.assign_user)   # noqa: E731
 
         if a.mode == "console":
-            print(USAGE + "\n(band karne ke liye Ctrl+C)")
+            print(USAGE + "\n(press Ctrl+C to stop)")
             while True:
                 try:
                     text = input("> ")
                 except (KeyboardInterrupt, EOFError):
                     break
-                print(handler(text, "console") or "(job message nahi hai - ignore)")
+                print(handler(text, "console") or "(not a job message - ignored)")
             return
 
-        wa_ctx = p.chromium.launch_persistent_context("profile_whatsapp", headless=False)
+        wa_ctx = p.chromium.launch_persistent_context(str(PROFILE_DIR), headless=False)
         wa = wa_open(wa_ctx)
         try:
             if a.mode == "selfchat":
                 wa_open_self(wa, a.self_number)
-                print("Bot chal raha hai (selfchat). Rokne ke liye Ctrl+C.")
-                selfchat_loop(wa, handler)
+                print("The bot is running (selfchat). Press Ctrl+C to stop.")
+                selfchat_loop(wa, handler, announce=ANNOUNCE)
             else:
-                print("Bot chal raha hai. Rokne ke liye Ctrl+C.")
+                print("The bot is running. Press Ctrl+C to stop.")
                 while True:
                     try:
                         busy = wa_poll_once(wa, handler, a.allow_all)
@@ -364,7 +380,14 @@ def main():
                         busy = False
                     time.sleep(1 if busy else 3)
         except KeyboardInterrupt:
-            print("Band.")
+            if a.mode == "selfchat" and ANNOUNCE:                 # best effort: tell the chat the bot is offline
+                try:
+                    wa_send(wa, BOT_MARK + "Offline now. Messages sent from now on will not be processed "
+                                           "until the bot is started again.")
+                    time.sleep(2)
+                except Exception:                                 # noqa: BLE001
+                    pass
+            print("Stopped.")
 
 
 if __name__ == "__main__":

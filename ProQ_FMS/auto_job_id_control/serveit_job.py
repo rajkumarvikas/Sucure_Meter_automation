@@ -1,14 +1,14 @@
 """
 ServeIT (MSEDCL ProQ_1500_FMS) job creation - removal / repair / breakdown
 
-Steps removal.py aur repair.py se liye gaye hain (login, hierarchy tick, grid me exact meter select,
-Save popup se Job ID padhna). Naya sirf ye hai:
-  * ek hi file me teeno job types (JOB_TYPES)
-  * substation search me ek se zyada match ho to galat substation nahi chunta, error deta hai
-  * session expire ho jaye to dobara login
-  * --inspect: Breakdown form ke field ids nikalne ke liye
+The steps are taken from removal.py and repair.py (login, hierarchy tick, exact meter selection in the grid,
+reading the Job ID from the Save popup). What is new:
+  * all three job types in one file (JOB_TYPES)
+  * if more than one substation matches, it does not pick a wrong one - it reports an error instead
+  * it logs in again if the session expires
+  * --inspect: lists the form field ids (useful for the Breakdown form)
 
-Test / selector dhundhna:
+Test / find selectors:
     python serveit_job.py --inspect breakdown --substation "ANTROLI"
 """
 import getpass
@@ -23,8 +23,8 @@ from playwright.sync_api import sync_playwright
 
 # ------------------------- CONFIGURATION -------------------------
 BASE = "https://ffsaws.fieldservices.online:1070"
-USERNAME = os.environ.get("FFS_USER", "proqfms")
-ASSIGN_LOGIN_USER = USERNAME                                    # job banane aur assign karne ka login ek hi hai
+USERNAME = os.environ.get("FFS_USER", "138VIKASK")
+ASSIGN_LOGIN_USER = USERNAME                                    # the same login is used to create and to assign jobs
 ASSIGN_URL = f"{BASE}/JobManagement/AssignJob"
 DEFAULT_DEVICE_TYPE = "Power Transformer"
 
@@ -32,16 +32,16 @@ HEADLESS = False
 SLOW_MO = 100
 LOADING_TIMEOUT = 90_000
 SELECT_TIMEOUT = 15_000
-# Sab output ek jagah: output/errors (error screenshots) aur output/results (jobs_log.xlsx, baaki screenshots)
+# All output in one place: output/errors (error screenshots) and output/results (jobs_log.xlsx, other screenshots)
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 ERRORS_DIR = OUTPUT_DIR / "errors"
 RESULTS_DIR = OUTPUT_DIR / "results"
 for _d in (ERRORS_DIR, RESULTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-# Har job type ke constant fields. type: select | select2 | text | checkbox
+# Constant fields for each job type. type: select | select2 | text | checkbox
 _DEVICE = {"selector": "#ddlPT_Feeder", "type": "select", "value": DEFAULT_DEVICE_TYPE,
-           "label": "Select device type"}      # id na mile to is label ke baad wala dropdown use hota hai
+           "label": "Select device type"}      # if the id is not found, the dropdown after this label is used
 JOB_TYPES = {
     "removal": {
         "service": "Meter Removal",
@@ -57,16 +57,16 @@ JOB_TYPES = {
         "save_btn": "#btnSaveSystemData",
         "fields": [_DEVICE],
     },
-    # BREAKDOWN (screenshot ke hisab se): job creation mode Electrical network, service Breakdown,
-    # job type Breakdown Maintenance, hierarchy MSED tick, device type Power Transformer; substation
-    # message se. Feeder / DT / Device rating / dates jaisa form me hai waisa hi chhoda jata hai
-    # (dates aaj ki pehle se bhari). View aur Save: pehle id (baaki do jaisi), na mile to button ka text.
+    # BREAKDOWN (based on the screenshot): job creation mode Electrical network, service Breakdown,
+    # job type Breakdown Maintenance, hierarchy MSED ticked, device type Power Transformer; the substation
+    # comes from the message. Feeder / DT / Device rating / dates are left exactly as the form shows them
+    # (the dates are pre-filled with today). View and Save: by id first (same as the other two), else by button text.
     "breakdown": {
         "service": "Breakdown",
         "job_type": "Breakdown Maintenance",
         "view_btn": "#btnviewSystemData",
         "save_btn": "#btnSaveSystemData",
-        "fields_first": True,        # Breakdown me substation list device type chunne ke baad aati hai (screenshot se)
+        "fields_first": True,        # on Breakdown the substation list loads only after the device type is chosen (from the screenshot)
         "fields": [
             _DEVICE,
             # {"selector": "#ddlDT", "type": "select", "value": "..."},          # Select DT *
@@ -77,12 +77,12 @@ JOB_TYPES = {
 
 
 class SubmissionUnconfirmed(Exception):
-    """Save click hua lekin confirmation popup nahi aaya."""
+    """Save was clicked but the confirmation popup did not appear."""
 
 
-# ------------------------- removal.py ke proven helpers (jaise ke taise) -------------------------
+# ------------------------- proven helpers from removal.py (unchanged) -------------------------
 def output_path(filename):
-    """error* files -> output/errors (date-time ke saath, overwrite nahi hote); baaki -> output/results."""
+    """error* files -> output/errors (with date-time, never overwritten); everything else -> output/results."""
     if filename.lower().startswith("error"):
         return ERRORS_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{filename}"
     return RESULTS_DIR / filename
@@ -277,13 +277,13 @@ def select_only_meter_row(page, meter_serial):
         raise RuntimeError(f"Selected row does not match meter {meter_serial}.")
 
 
-# ------------------------- naye / thode badle helpers -------------------------
+# ------------------------- new / modified helpers -------------------------
 def norm_name(s):
     return re.sub(r"\s+", " ", str(s or "")).strip().lower()
 
 
 def pick_service(page, text, container_id="select2-ddlElecservice-container"):
-    """Service dropdown (Select2) me exact naam chuno; exact na mile to contains."""
+    """Pick the exact name in the Service dropdown (Select2); fall back to "contains" if there is no exact match."""
     container = page.locator(f"#{container_id}")
     container.wait_for(state="visible", timeout=10_000)
     container.click()
@@ -305,7 +305,7 @@ def pick_service(page, text, container_id="select2-ddlElecservice-container"):
 
 
 class SubstationListEmpty(RuntimeError):
-    """Substation dropdown me sirf placeholder hai (list khali)."""
+    """The Substation dropdown has only the placeholder (the list is empty)."""
 
 
 GENERIC_WORDS = {"kv", "kva", "ss", "sub", "substation", "station", "gss", "the"}
@@ -313,7 +313,7 @@ OPTION_SEL = ".select2-results__option:not(.loading-results):not(.select2-result
 
 
 def norm_key(s):
-    """Spaces / symbols / case hatao: '33/11 KV ANTROLI' == '33/11KV Antroli'."""
+    """Ignore spaces / symbols / case: '33/11 KV ANTROLI' == '33/11KV Antroli'."""
     return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
 
 
@@ -322,7 +322,7 @@ def name_words(text):
 
 
 def search_terms(text):
-    """Site ki search 'naam ke shuru se' ho ya 'beech se' - dono ke liye kuch terms."""
+    """Search terms to try, whether the site searches from the start of the name or from anywhere in it."""
     t1 = re.sub(r"\s+", " ", re.sub(r"\s*/\s*", "/", text)).strip()          # '33 /11 KV' -> '33/11 KV'
     t2 = re.sub(r"(?<=\d)\s+(?=KV)", "", t1, flags=re.I)                      # '33/11 KV' -> '33/11KV'
     words = name_words(text)
@@ -335,7 +335,7 @@ def search_terms(text):
 
 
 def read_all_options(page, max_scrolls=40):
-    """Dropdown ki saari rendered options (scroll karke pagination bhi load karta hai)."""
+    """All rendered options of the dropdown (scrolls down to load paginated results too)."""
     opts = page.locator(OPTION_SEL)
     prev = -1
     for _ in range(max_scrolls):
@@ -347,17 +347,17 @@ def read_all_options(page, max_scrolls=40):
                                  if (el) el.scrollTop = el.scrollHeight; }""")
         page.wait_for_timeout(500)
     texts = [re.sub(r"\s+", " ", t).strip() for t in opts.all_inner_texts() if t.strip()]
-    return [t for t in texts if t.lower() != "select"]               # placeholder "Select" option nahi hai
+    return [t for t in texts if t.lower() != "select"]               # the "Select" placeholder is not a real option
 
 
 def match_substation(text, raw):
-    """(chosen, None) | (None, reason). Ek se zyada match ho to RuntimeError (galat job na bane)."""
+    """(chosen, None) | (None, reason). Raises RuntimeError if more than one option matches (so no wrong job is created)."""
     words = name_words(text)
     key = norm_key(text)
     levels = [
-        [r for r in raw if norm_key(r) == key],                                        # exact (spacing ignore)
-        [r for r in raw if key in norm_key(r)],                                        # naam option ke andar
-        [r for r in raw if words and all(norm_key(w) in norm_key(r) for w in words)],  # saare shabd maujood
+        [r for r in raw if norm_key(r) == key],                                        # exact (ignoring spacing)
+        [r for r in raw if key in norm_key(r)],                                        # the name is inside the option
+        [r for r in raw if words and all(norm_key(w) in norm_key(r) for w in words)],  # all the words are present
     ]
     for level in levels:
         if len(level) == 1:
@@ -365,10 +365,10 @@ def match_substation(text, raw):
         if len(level) > 1:
             raise RuntimeError(f"Several substations match '{text}': " + " | ".join(level[:6])
                                + " - send the full name")
-    # Fallback: naam ke aakhri 1, phir 2 letters hatake dobara check (spelling ka antar). Sirf tab jab ek hi match ho.
+    # Fallback: drop the last 1, then the last 2 letters of the name and check again (spelling differences). Only when exactly one option matches.
     for cut in (1, 2):
         short = key[:-cut]
-        if len(short) < 8:                                   # bahut chhota naam = galat match ka risk
+        if len(short) < 8:                                   # a very short name risks a wrong match
             break
         hits = [r for r in raw if short in norm_key(r)]
         if len(hits) == 1:
@@ -380,21 +380,21 @@ def match_substation(text, raw):
 
 
 def pick_substation(page, text):
-    """Substation chuno.
-    1) Pehle bina type kiye poori list padhta hai (search ke tareeke par nirbhar nahi) aur khud match karta hai.
-    2) List khali ho (site type karne par hi list deti ho) to alag-alag search terms try karta hai.
-    Naam ka spacing alag ho (33/11 KV vs 33/11KV) to bhi chalta hai. Galat/adhura match ho to error deta hai."""
+    """Pick the substation.
+    1) First read the whole list without typing anything (so it does not depend on how the site searches) and match it here.
+    2) If the list is empty (the site lists options only after typing), try several different search terms.
+    Different spacing in the name (33/11 KV vs 33/11KV) is fine. A wrong or partial match raises an error."""
     container = page.locator("#select2-ddlElecSubstation-container")
     container.wait_for(state="visible", timeout=10_000)
     container.click()
     search = page.locator(".select2-search--dropdown .select2-search__field:visible").first
     search.wait_for(state="visible", timeout=5_000)
-    page.wait_for_timeout(800)                              # list load hone do
+    page.wait_for_timeout(800)                              # let the list load
 
     raw = read_all_options(page)
     chosen, _why = match_substation(text, raw) if raw else (None, "empty list")
 
-    if chosen is None and not raw:                          # list type karne par hi aati hai
+    if chosen is None and not raw:                          # the list appears only after typing
         for term in search_terms(text):
             search.fill("")
             search.fill(term)
@@ -413,7 +413,7 @@ def pick_substation(page, text):
                                       "Check that the hierarchy and device type are selected in ServeIT.")
         import difflib
         near = difflib.get_close_matches(norm_key(text), [norm_key(r) for r in raw], n=4, cutoff=0.5)
-        near_names = [next(r for r in raw if norm_key(r) == k) for k in near]       # sabse kareeb pehle
+        near_names = [next(r for r in raw if norm_key(r) == k) for k in near]       # closest first
         raise RuntimeError(f"'{text}' not found among {len(raw)} substations on ServeIT."
                            + (" Closest: " + " | ".join(near_names) if near_names else ""))
 
@@ -428,7 +428,7 @@ def pick_substation(page, text):
 
 
 def field_locator(page, field):
-    """Pehle id se; na mile to label ke baad wale dropdown se."""
+    """By id first; if it is not found, use the dropdown after the label."""
     loc = page.locator(field["selector"])
     try:
         loc.wait_for(state="visible", timeout=4_000)
@@ -444,7 +444,7 @@ def field_locator(page, field):
 
 
 def fields_ok(page, fields):
-    """Select-type fields abhi bhi wahi value dikha rahe hain? (substation chunne par reset to nahi hue)"""
+    """Do the select-type fields still show the expected value? (they may reset when a substation is chosen)"""
     for field in fields:
         if field["type"] != "select":
             continue
@@ -490,7 +490,7 @@ def login(page, password, username=None):
 def open_create_job_form(page, kind, password):
     cfg = JOB_TYPES[kind]
     page.goto(f"{BASE}/JobManagement/CreateJob", wait_until="domcontentloaded")
-    if "login" in page.url.lower():                    # session expire ho gaya
+    if "login" in page.url.lower():                    # the session expired
         login(page, password)
         page.goto(f"{BASE}/JobManagement/CreateJob", wait_until="domcontentloaded")
     page.locator("#tabelectricaljobs").click()
@@ -511,7 +511,7 @@ JS_VALIDATION = """() => {
 
 
 def click_btn(page, css, text):
-    """Pehle id se (visible wala), na mile to button ke text (View / Save) se."""
+    """By id first (the visible one); if it is not found, by the button text (View / Save)."""
     loc = page.locator(f"{css}:visible")
     if loc.count():
         loc.first.click()
@@ -522,10 +522,10 @@ def click_btn(page, css, text):
 
 
 def select_substation_and_fields(page, cfg, substation):
-    """Substation aur constant fields (device type ...) set karo.
-    Order: removal/repair me pehle substation; breakdown me pehle device type (fields_first).
-    Substation list khali mile to fields pehle lagake dobara try. Substation chunne ke baad fields
-    reset ho gaye hon to dobara lagata hai."""
+    """Set the substation and the constant fields (device type ...).
+    Order: substation first for removal/repair; device type first for breakdown (fields_first).
+    If the substation list is empty, apply the fields first and try again. If the fields were
+    reset after choosing the substation, apply them again."""
     fields_done = False
     if cfg.get("fields_first"):
         apply_fields(page, cfg["fields"])
@@ -535,7 +535,7 @@ def select_substation_and_fields(page, cfg, substation):
     except SubstationListEmpty:
         if fields_done:
             raise
-        apply_fields(page, cfg["fields"])                   # shayad list device type ke baad aati hai
+        apply_fields(page, cfg["fields"])                   # the list may only appear after the device type is chosen
         fields_done = True
         wait_idle(page)
         chosen = pick_substation(page, substation)
@@ -561,7 +561,7 @@ def create_one_job(page, kind, substation, meter):
             message = popup.inner_text().strip()
             break
         problem = page.evaluate(JS_VALIDATION) if waited >= 3_000 else ""
-        if problem:                                     # form ne save roka (jaise required field khali)
+        if problem:                                     # the form blocked the save (e.g. a required field is empty)
             safe_screenshot(page, "error_validation.png")
             raise RuntimeError(f"Form validation stopped the save: {problem}")
         page.wait_for_timeout(500)
@@ -582,7 +582,7 @@ def create_one_job(page, kind, substation, meter):
     return {"status": "unrecognized", "job_id": "", "message": message, "substation": chosen}
 
 
-# ------------------------- Assign job (assign_job.py ke steps) -------------------------
+# ------------------------- Assign job (steps from assign_job.py) -------------------------
 JS_SELECT = """
 (ids) => {
   const want = new Set(ids);
@@ -606,7 +606,7 @@ JS_SELECT = """
 
 def assign_open(page, password):
     page.goto(ASSIGN_URL, wait_until="domcontentloaded")
-    if "login" in page.url.lower():                    # session expire
+    if "login" in page.url.lower():                    # session expired
         login(page, password, ASSIGN_LOGIN_USER)
         page.goto(ASSIGN_URL, wait_until="domcontentloaded")
     page.click("#tabunassign")
@@ -627,7 +627,7 @@ def assign_select_job_type(page, job_type):
 
 
 def view_jobs(page):
-    """View dabao (3 tareeke) aur 'Assign All' button aane tak ruko."""
+    """Click View (3 ways) and wait until the 'Assign All' button appears."""
     page.keyboard.press("Escape")
     btn = page.locator("#btnview")
     btn.wait_for(state="visible", timeout=10_000)
@@ -698,7 +698,7 @@ def save_assign(page):
 
 
 def assign_jobs(page, password, kind, job_ids, user_name):
-    """Naye bane job IDs ko user ko assign karo. Naya job list me der se aaye to ek baar dobara try."""
+    """Assign the newly created job IDs to the user. If a new job is slow to show up in the list, try once more."""
     cfg = JOB_TYPES[kind]
     matched, missing = [], list(job_ids)
     for attempt in range(2):
@@ -712,7 +712,7 @@ def assign_jobs(page, password, kind, job_ids, user_name):
             if matched:
                 break
         if attempt == 0:
-            page.wait_for_timeout(4_000)                # job list me aane do, phir dobara
+            page.wait_for_timeout(4_000)                # let the job show up in the list, then try again
     if not matched:
         safe_screenshot(page, "error_assign_nojobs.png")
         raise RuntimeError(f"Job ID(s) {', '.join(job_ids)} not found in Unassigned jobs")
@@ -727,7 +727,7 @@ def assign_jobs(page, password, kind, job_ids, user_name):
 
 
 class ServeIT:
-    """Bot ke liye ek logged-in session. create_job() kabhi exception nahi uthata."""
+    """A logged-in session for the bot. create_job() never raises an exception."""
 
     def __init__(self, page, password, dry_run=False, assign_page=None, assign_password=""):
         self.page, self.password, self.dry_run = page, password, dry_run
@@ -749,7 +749,7 @@ class ServeIT:
                     "message": f"{type(exc).__name__}: {str(exc).splitlines()[0]}"}
 
     def assign_jobs(self, kind, job_ids, user_name):
-        """Kabhi exception nahi uthata."""
+        """Never raises an exception."""
         if self.dry_run:
             return {"status": "assigned", "assigned_ids": list(job_ids), "missing": [], "user": user_name,
                     "message": "dry run"}
@@ -764,7 +764,7 @@ class ServeIT:
                     "message": f"{type(exc).__name__}: {str(exc).splitlines()[0]}"}
 
 
-# ------------------------- --inspect (Breakdown ke field ids nikalne ke liye) -------------------------
+# ------------------------- --inspect (to find the field ids, e.g. for the Breakdown form) -------------------------
 JS_DUMP = """() => [...document.querySelectorAll('select, input, textarea, button, [id^=select2-][id$=-container]')].map(e => {
   const id = e.id || '';
   const lab = (id && document.querySelector(`label[for="${id}"]`)) || e.closest('div')?.querySelector('label');
